@@ -23,6 +23,16 @@ LABEL org.opencontainers.image.title="data-processing-service" \
 
 WORKDIR /app
 
+# Remove bundled package managers (npm/corepack/yarn) not needed at runtime
+# Eliminates base-image npm/tar/pacote CVEs and minimizes runtime attack surface
+RUN rm -rf /usr/local/lib/node_modules \
+           /usr/local/bin/npm \
+           /usr/local/bin/npx \
+           /usr/local/bin/corepack \
+           /opt/yarn* \
+           /usr/local/bin/yarn \
+           /usr/local/bin/yarnpkg
+
 COPY --from=deps --chown=node:node /app/node_modules ./node_modules
 COPY --chown=node:node app/package.json ./package.json
 COPY --chown=node:node app/src ./src
@@ -32,6 +42,6 @@ USER node
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health/live').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health/live').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
 
 CMD ["node", "src/server.js"]
