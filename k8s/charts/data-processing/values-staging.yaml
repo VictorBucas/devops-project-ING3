@@ -1,0 +1,18 @@
+environment: staging
+
+config:
+  logLevel: debug
+
+api:
+  replicaCount: 2
+  service:
+    type: NodePort
+    port: 80
+    nodePort: 30080
+
+worker:
+  replicaCount: 2
+  service:
+    type: NodePort
+    port: 3001
+    nodePort: 30081

@@ -1,0 +1,30 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: st2dce-devops
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      # Staging API (NodePort 30080)
+      - containerPort: 30080
+        hostPort: 30080
+        protocol: TCP
+      # Production API (NodePort 30090)
+      - containerPort: 30090
+        hostPort: 30090
+        protocol: TCP
+      # Staging Worker metrics/health (NodePort 30081)
+      - containerPort: 30081
+        hostPort: 30081
+        protocol: TCP
+      # Production Worker metrics/health (NodePort 30091)
+      - containerPort: 30091
+        hostPort: 30091
+        protocol: TCP
+      # Reserved for R6 Observability (Grafana / Prometheus)
+      - containerPort: 30300
+        hostPort: 30300
+        protocol: TCP
+      - containerPort: 30900
+        hostPort: 30900
+        protocol: TCP
+  - role: worker

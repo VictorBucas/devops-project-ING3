@@ -1,0 +1,19 @@
+environment: ephemeral
+
+config:
+  logLevel: debug
+  jobTtlSeconds: "3600"
+
+api:
+  replicaCount: 2
+  service:
+    type: ClusterIP
+    port: 80
+    nodePort: null
+
+worker:
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    port: 3001
+    nodePort: null
