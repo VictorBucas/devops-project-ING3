@@ -9,15 +9,13 @@ A controlled outage removed all Redis replicas in a non-production Kubernetes na
 - Redis-backed queue operations become unavailable.
 - The worker cannot process queued jobs while Redis is unavailable.
 - API behavior degrades for operations that require Redis.
-- Record the actual user impact from the executed exercise rather than estimating it.
+- During the 23-second outage window (`18:05:06Z` to `18:05:29Z`) in namespace `r7-test`, `/health` returned HTTP `503` (`dependency_up=0`) and Redis-backed operations failed with `ECONNREFUSED` / `ETIMEDOUT`.
 
 ## Detection
 
 Detection may come from an API availability, error-rate, or latency alert; Kubernetes pod state; Redis or worker metric degradation; structured application logs; or a Grafana dashboard.
 
 ## Timeline
-
-Complete this table with UTC timestamps captured during execution.
 
 | Time (UTC) | Phase | Event | Evidence |
 |---|---|---|---|
@@ -60,11 +58,9 @@ The dedicated `r7-test` namespace isolated the exercise from existing `dev`, `st
 
 | Action | Owner | Deadline | Priority | Verification |
 |---|---|---|---|---|
-| Execute the Redis outage and attach timestamped evidence | Incident commander | 2026-12-31 | P1 | Timeline and captured evidence |
-| Add or tune Redis/API availability alert | Observability owner | 2027-01-15 | P1 | Alert fires and resolves during exercise |
-| Document dashboard and Loki log queries | Observability owner | 2027-01-15 | P2 | Queries reproduce from README/runbook |
-| Add bounded Redis retry and timeout behavior, if absent | Application owner | 2027-01-31 | P1 | Unit tests and fault injection pass |
-| Improve Redis resilience where appropriate | Platform owner | 2027-02-15 | P2 | Deployment review and recovery test |
-| Schedule a recurring game day | Team lead | 2027-03-01 | P2 | Calendar entry and exercise record |
-
-Before submission, replace role descriptions with named team members and agree on deadlines.
+| Connect Prometheus/Grafana/Loki scraping and alerting to the Kubernetes `kind` deployment | Observability owner (@AGMeunier) | 2027-01-15 | P1 | Alerts fire and resolve in-cluster during next drill |
+| Add a dedicated Redis availability alert (`dependency_up{dependency="redis"} == 0`) | Observability owner (@AGMeunier) | 2027-01-15 | P1 | Alert transitions to `Firing` when Redis is scaled to 0 |
+| Keep dashboard and Loki log queries aligned with deployed labels | Observability owner (@AGMeunier) | 2027-01-15 | P2 | Queries in `README.md` and `docs/runbook.md` return live data |
+| Add bounded Redis retry and timeout behavior in `app/src/store.js` | Application owner (@VictorBucas) | 2027-01-31 | P1 | Unit tests and fault injection pass without hanging requests |
+| Evaluate HA Redis (Sentinel / managed service) and PodDisruptionBudget | Platform owner (@Brmstone) | 2027-02-15 | P2 | Architecture review and failover test |
+| Schedule a recurring quarterly game day using `docs/runbook.md` | Incident commander (@B-Gaspard) | 2027-03-01 | P2 | Calendar entry and updated exercise record |

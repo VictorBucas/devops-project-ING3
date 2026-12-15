@@ -1,4 +1,4 @@
-﻿# Incident Timeline
+# Incident Timeline
 
 ## Exercise record
 
@@ -10,9 +10,9 @@
 | Services | `data-processing-api`, `data-processing-worker` |
 | Dependency | Redis |
 | Environment | Approved non-production Kubernetes namespace |
-| Incident commander | Assign before the exercise |
+| Incident commander | @B-Gaspard |
 
-Do not mark this incident complete until the UTC timestamps and evidence are captured.
+Recorded UTC timestamps and evidence from the executed exercise:
 
 | Evidence field | Recorded value |
 |---|---|
@@ -36,7 +36,7 @@ Establish the baseline and keep it visible during the exercise:
 ```bash
 kubectl config current-context
 kubectl get deployments,pods,services -n <namespace>
-kubectl port-forward -n <namespace> service/data-processing-api 3000:3000
+kubectl port-forward -n <namespace> service/data-processing-api 3000:80
 curl -f http://127.0.0.1:3000/health
 curl -fsS http://127.0.0.1:3000/metrics
 ```
@@ -44,7 +44,7 @@ curl -fsS http://127.0.0.1:3000/metrics
 Inject the controlled fault by scaling Redis to zero replicas:
 
 ```bash
-kubectl scale deployment redis -n <namespace> --replicas=0
+kubectl scale deployment data-processing-redis -n <namespace> --replicas=0
 ```
 
 Capture state and logs:
@@ -63,8 +63,8 @@ Record the detection time and the first observable symptom: alert, dashboard det
 Restore Redis capacity first:
 
 ```bash
-kubectl scale deployment redis -n <namespace> --replicas=1
-kubectl rollout status deployment/redis -n <namespace> --timeout=180s
+kubectl scale deployment data-processing-redis -n <namespace> --replicas=1
+kubectl rollout status deployment/data-processing-redis -n <namespace> --timeout=180s
 ```
 
 If API or worker pods remain unhealthy, restart only after confirming that Redis is ready:
@@ -86,8 +86,8 @@ Redis restoration is the immediate fix for this exercise. Lasting fixes are revi
 
 ```bash
 kubectl get deployments,pods -n <namespace>
-kubectl get endpoints redis -n <namespace>
-kubectl rollout status deployment/redis -n <namespace> --timeout=180s
+kubectl get endpoints data-processing-redis -n <namespace>
+kubectl rollout status deployment/data-processing-redis -n <namespace> --timeout=180s
 kubectl rollout status deployment/data-processing-api -n <namespace> --timeout=180s
 kubectl rollout status deployment/data-processing-worker -n <namespace> --timeout=180s
 curl -f http://127.0.0.1:3000/health
