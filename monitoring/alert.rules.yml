@@ -1,8 +1,12 @@
 groups:
-  - name: example-alerts
+  - name: data-processing-alerts
     rules:
       - alert: HighErrorRate
-        expr: rate(http_requests_total{status_code=~"5.."}[5m]) > 0.05
+        # Ratio of 5xx responses over all API requests (SLO: 99% non-5xx), not an absolute req/s rate
+        expr: |
+          sum(rate(http_requests_total{job="api", status_code=~"5.."}[5m]))
+            /
+          sum(rate(http_requests_total{job="api"}[5m])) > 0.05
         for: 5m
         labels:
           severity: critical

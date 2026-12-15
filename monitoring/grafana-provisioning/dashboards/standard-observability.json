@@ -73,7 +73,7 @@
       },
       "targets": [
         {
-          "expr": "{app=\"api\"} |~ \"error|fail|exception\"",
+          "expr": "{container=\"api\"} |~ \"error|fail|exception\"",
           "refId": "A"
         }
       ],
