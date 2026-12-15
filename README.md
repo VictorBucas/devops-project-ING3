@@ -1,6 +1,6 @@
 # ST2DCE DevOps Project — Data-Processing Service
 
-End-to-end DevOps project built around a **data-processing service (REST API + Redis queue consumer worker)** covering containerization, CI/CD automation, Infrastructure as Code (Terraform), Kubernetes deployment, observability, and incident management.
+End-to-end DevOps project built around a **data-processing service (REST API + Redis queue consumer worker)** covering containerization, CI/CD automation, Kubernetes deployment (Helm), Infrastructure as Code (Terraform), observability, and incident management.
 
 > **Collaboration & Git Workflow:** See [CONTRIBUTING.md](CONTRIBUTING.md) for our Simplified Git Flow branching strategy (`main` / `develop` / feature branches), Conventional Commits, Pull Request review rules, and zero-secrets policy.
 
@@ -12,7 +12,7 @@ The application consists of **three cooperating components**:
 
 1. **REST API (`app/src/server.js`, port `3000`)**: Accepts data-processing jobs, enqueues them into Redis, exposes job status/results, `/health`, `/health/live`, and Prometheus `/metrics`, and writes structured JSON logs to `stdout`.
 2. **Queue Consumer Worker (`app/src/worker.js`, port `3001`)**: Continuously pops jobs from the Redis queue (`BRPOP`), processes payloads (`text_stats`, `number_stats`, `normalize_records`), persists results back to Redis, emits structured JSON logs to `stdout`, and exposes `/health`, `/health/live`, and `/metrics`.
-3. **Redis (`redis:7.4.12-alpine3.22`, port `6379`)**: Serves as both the job queue and the job state/results store.
+3. **Redis (`redis:7.4.12-alpine3.22`, port `6379`)**: Serves as both the job queue and the job state/results store (authenticated via Kubernetes `Secret` in cluster deployments).
 
 ### API Endpoints
 
@@ -34,7 +34,8 @@ The application consists of **three cooperating components**:
 .
 ├── .github/
 │   ├── workflows/
-│   │   └── ci.yml            # GitHub Actions CI/CD pipeline
+│   │   ├── ci.yml            # CI/CD pipeline (lint, tests, Trivy, GHCR SHA push, Helm CD)
+│   │   └── ephemeral.yml     # Automated ephemeral PR environments (create & destroy)
 │   └── pull_request_template.md
 ├── app/
 │   ├── src/                  # API, queue consumer worker, Redis store, metrics, JSON logger
@@ -42,6 +43,12 @@ The application consists of **three cooperating components**:
 │   ├── eslint.config.js      # ESLint static analysis config
 │   ├── package.json
 │   └── package-lock.json
+├── k8s/
+│   ├── kind-config.yaml      # Local 2-node kind cluster config with staging/prod NodePorts
+│   └── charts/
+│       └── data-processing/  # Helm chart (Deployments, Services, ConfigMap, Secret, values)
+├── scripts/
+│   └── k8s-smoke-test.mjs    # Cross-platform Kubernetes post-deploy verification script
 ├── Dockerfile                # Optimized multi-stage, non-root, pinned Node 22 Alpine image
 ├── .dockerignore
 ├── docker-compose.yml        # Local 3-component stack (Redis + API + Worker)
@@ -60,13 +67,13 @@ The application consists of **three cooperating components**:
 
 - [x] **R1.** Git repository, Simplified Git Flow (`main` + `develop`), PR template, `.gitignore`
 - [x] **App.** Data-processing service (REST API + Redis queue consumer + `/health`, `/metrics`, JSON logs)
-- [x] **R2.** CI/CD pipeline (lint, unit tests, npm audit & Trivy fs/image scans, immutable SHA push to GHCR, automated deploy)
+- [x] **R2.** CI/CD pipeline (lint, unit tests, npm audit & Trivy fs/image scans, immutable SHA push to GHCR, automated Helm CD)
 - [x] **R3.** Optimized multi-stage non-root `Dockerfile` + `.dockerignore` + pinned versions
 - [x] **R4.** Kubernetes deployment (API/worker Deployments, Services, ConfigMap, generated Secret, probes, limits, ≥2 replicas)
 - [x] **R5.** Terraform IaC for the cluster/namespace + CI plan, ephemeral deploy and destroy
 - [ ] **R6.** Observability (Prometheus, Grafana dashboard, ≥2 symptom-based alerts, SLO, Loki logs)
 - [ ] **R7.** Fault injection, incident timeline, blameless postmortem, runbook
-- [ ] **R8.** Full architecture diagram, rebuild-from-scratch verification, hybrid/multi-cloud design
+- [ ] **R8.** Full architecture diagram & rebuild-from-scratch verification
 
 ---
 
@@ -81,7 +88,7 @@ The application consists of **three cooperating components**:
 
 ## How to Run Locally
 
-### Option 1 — Full stack with Docker Compose (recommended)
+### Option 1 — Quick stack with Docker Compose
 
 ```bash
 docker compose up --build
@@ -90,18 +97,11 @@ docker compose up --build
 Submit a sample job and verify the worker processes it:
 
 ```bash
-# 1. Check health
 curl http://localhost:3000/health
-
-# 2. Submit a job
 curl -X POST http://localhost:3000/api/v1/jobs \
   -H "Content-Type: application/json" \
   -d '{"type":"text_stats","payload":{"text":"DevOps automates build test deploy and monitor"}}'
-
-# 3. Inspect job result (replace <JOB_ID>)
 curl http://localhost:3000/api/v1/jobs/<JOB_ID>
-
-# 4. Inspect Prometheus metrics
 curl http://localhost:3000/metrics
 ```
 
@@ -121,9 +121,74 @@ npm --prefix app run test:coverage
 
 ---
 
-## CI/CD Pipeline (GitHub Actions)
+## How to Deploy on Kubernetes (`kind` + Helm)
 
-Defined in [.github/workflows/ci.yml](.github/workflows/ci.yml) and triggered on Pull Requests and pushes to `develop` / `main`:
+### 1. Create the local `kind` cluster
+
+```bash
+kind create cluster --config k8s/kind-config.yaml
+kubectl cluster-info --context kind-st2dce-devops
+```
+
+### 2. Deploy `staging` or `production` via Helm
+
+```bash
+# Staging (exposed on http://localhost:30080)
+helm upgrade --install data-processing k8s/charts/data-processing \
+  --namespace staging --create-namespace \
+  -f k8s/charts/data-processing/values-staging.yaml \
+  --set image.tag=sha-<COMMIT_SHA> \
+  --atomic --wait --timeout 5m
+
+# Production (exposed on http://localhost:30090)
+helm upgrade --install data-processing k8s/charts/data-processing \
+  --namespace production --create-namespace \
+  -f k8s/charts/data-processing/values-production.yaml \
+  --set image.tag=sha-<COMMIT_SHA> \
+  --atomic --wait --timeout 5m
+```
+
+### 3. Verify rollout, traceability & rollback
+
+```bash
+kubectl -n staging get pods,svc
+kubectl -n staging rollout status deployment/data-processing-api
+kubectl -n staging rollout history deployment/data-processing-api
+curl http://localhost:30080/health
+
+# Rollback to previous release if needed
+kubectl -n staging rollout undo deployment/data-processing-api
+```
+
+### 4. Destroy
+
+```bash
+helm uninstall data-processing -n staging
+helm uninstall data-processing -n production
+kind delete cluster --name st2dce-devops
+```
+
+---
+
+## CI/CD Pipeline & Self-Hosted Local CD (GitHub Actions)
+
+### Continuous Integration & Delivery ([.github/workflows/ci.yml](.github/workflows/ci.yml))
+1. **Lint & Unit Tests** — `npm ci`, ESLint (`src` + `tests`), unit/API tests with coverage (`node --test`), `Hadolint` on `Dockerfile`, and `helm lint --strict` + `helm template` on `k8s/charts/data-processing`.
+2. **Dependency Security Scan** — Blocking `npm audit --omit=dev --audit-level=high` + Trivy filesystem scan (`CRITICAL`/`HIGH`).
+3. **Build, Trivy Image Scan & Push** — Builds the hardened multi-stage container image tagged with the **immutable commit SHA** (`ghcr.io/victorbucas/devops-project-ing3:sha-<commit>`), runs blocking Trivy image scan, executes a live multi-container smoke test, and pushes to GHCR on `develop` / `main`.
+4. **Automated Deployment (CD)** — Runs `helm upgrade --install --atomic --wait` using the immutable commit SHA tag into namespace `staging` (`develop`) or `production` (`main`), verifies `kubectl rollout status` & `rollout history`, and runs `scripts/k8s-smoke-test.mjs` against the deployed Kubernetes Service.
+   - **Self-Hosted Local `kind` Mode**: Register a GitHub Actions self-hosted runner on the host running `kind` (`Settings → Actions → Runners → New self-hosted runner`) and set repository variable `CD_RUNNER=self-hosted` (`Settings → Secrets and variables → Actions → Variables`).
+   - **Automatic Cloud Fallback**: When `CD_RUNNER` is unset, the deploy job automatically runs on `ubuntu-latest` with a temporary `kind` cluster so merges are never blocked while the local workstation is offline.
+
+### Ephemeral PR Environments ([.github/workflows/ephemeral.yml](.github/workflows/ephemeral.yml))
+- **PR opened / updated**: Builds the PR image, loads it into `kind`, deploys namespace `pr-<number>` with `values-ephemeral.yaml`, and validates it end-to-end with `scripts/k8s-smoke-test.mjs`.
+- **PR closed / merged**: Automatically uninstalls the Helm release and deletes namespace `pr-<number>`.
+
+---
+
+## Extending to a Hybrid or Multi-Cloud Setup (R4)
+
+Because the application is **stateless** (all state lives in Redis) and packaged as a **portable OCI image + parameterized Helm chart**, extending this local `kind` setup to a hybrid or multi-cloud architecture requires **zero application code changes**:
 
 1. **Lint & Unit Tests** — `npm ci`, ESLint (`src` + `tests`), unit & HTTP tests with coverage (`node --test`), and Dockerfile linting (`Hadolint`).
 2. **Dependency Security Scan** — `npm audit --omit=dev --audit-level=high` + Trivy filesystem scan (`CRITICAL`/`HIGH` blocking).
