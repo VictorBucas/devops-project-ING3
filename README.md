@@ -53,6 +53,7 @@ The application consists of **three cooperating components**:
 ├── .dockerignore
 ├── docker-compose.yml        # Local 3-component stack (Redis + API + Worker)
 ├── .env.example              # Environment variable template (no secrets)
+├── k8s/                      # Kubernetes namespace, API, worker, Redis and config manifests
 ├── infra/                    # Terraform Infrastructure as Code (upcoming)
 ├── monitoring/               # Prometheus, Grafana dashboards, alert rules, Loki (upcoming)
 ├── docs/                     # Architecture, runbook, incident timeline, postmortem
@@ -68,8 +69,8 @@ The application consists of **three cooperating components**:
 - [x] **App.** Data-processing service (REST API + Redis queue consumer + `/health`, `/metrics`, JSON logs)
 - [x] **R2.** CI/CD pipeline (lint, unit tests, npm audit & Trivy fs/image scans, immutable SHA push to GHCR, automated Helm CD)
 - [x] **R3.** Optimized multi-stage non-root `Dockerfile` + `.dockerignore` + pinned versions
-- [x] **R4.** Kubernetes Helm chart (Deployment ≥2 replicas, RollingUpdate, probes, limits, ConfigMap, Secret, SHA traceability, hybrid/multi-cloud design)
-- [ ] **R5.** Terraform IaC in `infra/` + `terraform validate`/`plan` in CI *(ephemeral PR environments already automated via Helm)*
+- [x] **R4.** Kubernetes deployment (API/worker Deployments, Services, ConfigMap, generated Secret, probes, limits, ≥2 replicas)
+- [ ] **R5.** Terraform IaC in `infra/` + ephemeral environment automation
 - [ ] **R6.** Observability (Prometheus, Grafana dashboard, ≥2 symptom-based alerts, SLO, Loki logs)
 - [ ] **R7.** Fault injection, incident timeline, blameless postmortem, runbook
 - [ ] **R8.** Full architecture diagram & rebuild-from-scratch verification
@@ -190,11 +191,86 @@ kind delete cluster --name st2dce-devops
 
 Because the application is **stateless** (all state lives in Redis) and packaged as a **portable OCI image + parameterized Helm chart**, extending this local `kind` setup to a hybrid or multi-cloud architecture requires **zero application code changes**:
 
-1. **Multi-Cluster Control Plane**: Replace `kind` with managed Kubernetes clusters across providers or on-premise + cloud (e.g., on-prem `k3s` / OpenShift + AWS EKS or GCP GKE), provisioned via modular Terraform backends (`infra/`).
-2. **Environment-Specific Helm Values**: Supply one `values-<cluster>.yaml` per target environment (changing `api.service.type` to `ClusterIP` fronted by a cloud `Ingress` / `Gateway API` controller with TLS via `cert-manager`, adjusting replica counts and HPA targets, and switching `redis` from an in-cluster Deployment to managed Redis such as AWS ElastiCache / GCP Memorystore via `ConfigMap` & external `Secret`).
-3. **Global Traffic & Failover**: Route external traffic through a global DNS / Anycast load balancer (e.g., Cloudflare, Route 53, or Global Accelerator) probing `/health` across regions; if one cluster loses its datastore (`503 degraded`), traffic automatically shifts to healthy clusters.
-4. **Registry & Secrets Portability**: Pull the same immutable SHA image from a replicated OCI registry (GHCR / Artifact Registry / ECR) and replace inline Secrets with External Secrets Operator (ESO) backed by Vault or cloud Secret Managers.
-5. **Federated Observability & CD**: Deploy identical Prometheus/Loki agents per cluster pushing to a centralized Thanos/Mimir + Grafana stack, and fan out the CD stage (or switch to Argo CD ApplicationSets) to roll out the same immutable commit SHA across clusters progressively (staging → canary cluster → all production clusters).
+1. **Lint & Unit Tests** — `npm ci`, ESLint (`src` + `tests`), unit & HTTP tests with coverage (`node --test`), and Dockerfile linting (`Hadolint`).
+2. **Dependency Security Scan** — `npm audit --omit=dev --audit-level=high` + Trivy filesystem scan (`CRITICAL`/`HIGH` blocking).
+3. **Build, Trivy Image Scan & Push** — Builds the multi-stage container image tagged with the **immutable commit SHA** (`ghcr.io/<owner>/<repo>:sha-<commit>`), runs a blocking Trivy image scan, executes a live multi-container integration smoke test (`Redis + API + Worker`), and pushes to GHCR on `develop`/`main`.
+4. **Automated Deployment** — Deploys the immutable commit-SHA image to `staging` (`develop`) or `production` (`main`) when `KUBE_CONFIG_B64` and `REDIS_PASSWORD` are configured for that GitHub environment. It applies the manifests, updates both app Deployments to the commit image, waits for rollouts, and prints rollout history.
+
+---
+
+## Kubernetes Deployment (R4)
+
+The manifests in [`k8s/`](k8s/) deploy the API and queue worker as separate two-replica Deployments, an internal Service for each, and a single Redis Deployment/Service for a small demonstration environment. The API Service is `ClusterIP`; use port-forwarding for local verification. Redis is included to make the example self-contained, not as a production data tier.
+
+### Deploy to a Kubernetes cluster
+
+1. **Prepare the cluster and tools.** Install `kubectl`, select the target cluster/context, and ensure it can pull the image from GHCR. If the GHCR package is private, create an `imagePullSecret` in the `data-processing` namespace and add its name under `imagePullSecrets` in both app pod specs.
+
+   ```powershell
+   kubectl config current-context
+   kubectl apply -f k8s/namespace.yaml
+   ```
+
+2. **Create the Redis credential.** [`k8s/data-processing.secret.example.yaml`](k8s/data-processing.secret.example.yaml) shows the required Secret shape; it contains only a placeholder and must not be applied as-is. Generate a value locally and create the cluster Secret with `kubectl` instead. This keeps credential values out of the repository; Kubernetes Secret data is base64-encoded, not encrypted by default, so enable encryption at rest and restrict RBAC access in real clusters.
+
+   ```powershell
+   $bytes = New-Object byte[] 32
+   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+   $rng.GetBytes($bytes)
+   $redisPassword = [Convert]::ToBase64String($bytes)
+   $rng.Dispose()
+   kubectl create secret generic data-processing-secrets `
+     --namespace data-processing `
+     --from-literal="redis-password=$redisPassword"
+   ```
+
+   Keep the generated value in a password manager. CI creates/updates this same Secret from the `REDIS_PASSWORD` secret configured on each GitHub `staging` and `production` environment.
+
+3. **Set the release image.** CI replaces the example image tag during deployment with `ghcr.io/victorbucas/devops-project-ing3:sha-<full-commit-sha>`. For a manual release, replace `sha-REPLACE_WITH_COMMIT_SHA` in `k8s/api.yaml` and `k8s/worker.yaml` with the full commit SHA that was built and pushed to GHCR. Never deploy a mutable `latest` tag.
+
+4. **Apply the app configuration and workloads.**
+
+   ```powershell
+   kubectl apply -f k8s/configmap.yaml
+   kubectl apply -f k8s/redis.yaml
+   kubectl apply -f k8s/api.yaml
+   kubectl apply -f k8s/worker.yaml
+   kubectl rollout status -n data-processing deployment/data-processing-redis
+   kubectl rollout status -n data-processing deployment/data-processing-api
+   kubectl rollout status -n data-processing deployment/data-processing-worker
+   ```
+
+5. **Verify health and submit a job.** Forward the internal API Service to your machine, then use the existing health and job endpoints.
+
+   ```powershell
+   kubectl port-forward -n data-processing service/data-processing-api 3000:80
+   ```
+
+   In another terminal:
+
+   ```powershell
+   Invoke-RestMethod http://localhost:3000/health
+   Invoke-RestMethod -Method Post http://localhost:3000/api/v1/jobs `
+     -ContentType 'application/json' `
+     -Body '{"type":"text_stats","payload":{"text":"Kubernetes deployment check"}}'
+   kubectl get deployments,services -n data-processing
+   ```
+
+6. **Inspect a release and roll it back if needed.** The immutable image tag contains the source commit SHA; `APP_VERSION` in the image is built from that same SHA. Each Deployment retains up to 10 revisions.
+
+   ```powershell
+   kubectl rollout history -n data-processing deployment/data-processing-api
+   kubectl rollout history -n data-processing deployment/data-processing-api --revision=2
+   kubectl rollout undo -n data-processing deployment/data-processing-api
+   ```
+
+   Check the worker history/rollback the same way. To verify the currently running image, use `kubectl get deployment -n data-processing data-processing-api -o jsonpath="{.spec.template.spec.containers[0].image}"`.
+
+### Extending to hybrid or multi-cloud
+
+These are standard Kubernetes API resources, so the app Deployments, probes, resource budgets, and rolling-update policy can be promoted across conformant clusters with Kustomize or Helm and a GitOps controller such as Argo CD or Flux. Keep a common base and put per-cluster differences (replica counts, resource sizing, hostnames, storage classes, and registry settings) in environment overlays rather than forking manifests.
+
+For a hybrid or multi-cloud production design, use a managed Redis-compatible service or a supported replicated data tier instead of this single, ephemeral Redis Deployment; provide private, encrypted connectivity from each cluster and keep queue/data durability independent of pod lifecycle. Use each cloud's ingress/load-balancer and workload-identity integration, while keeping external DNS, TLS, observability, and policy consistent. Store secrets in a managed secret service and synchronize them into each cluster through an approved CSI/external-secrets integration. Publish the same immutable, signed image digest to registries reachable by every cluster, and let GitOps or a controlled deployment pipeline promote the identical release while retaining per-cluster rollout history.
 
 ---
 

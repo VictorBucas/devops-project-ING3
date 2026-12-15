@@ -242,17 +242,35 @@ jobs:
         shell: bash
         env:
           KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
         run: |
           set -euo pipefail
           EPHEMERAL_CLUSTER="false"
 
-          if [ -n "${KUBE_CONFIG_B64:-}" ]; then
-            echo "Using KUBE_CONFIG_B64 secret for target cluster"
+          if [ -n "${KUBE_CONFIG_B64}" ] && [ -n "$(find k8s -maxdepth 2 \( -name '*.yaml' -o -name '*.yml' \) 2>/dev/null)" ]; then
+            if [ -z "${REDIS_PASSWORD}" ]; then
+              echo "REDIS_PASSWORD must be configured for the ${TARGET_ENV} GitHub environment." >&2
+              exit 1
+            fi
+            echo "Kubernetes configuration detected — applying rollout..."
             mkdir -p "${HOME}/.kube"
             echo "${KUBE_CONFIG_B64}" | base64 -d > "${HOME}/.kube/config"
             chmod 600 "${HOME}/.kube/config"
-          elif kubectl cluster-info >/dev/null 2>&1; then
-            echo "Connected to persistent cluster context: $(kubectl config current-context)"
+            kubectl create namespace data-processing --dry-run=client -o yaml | kubectl apply -f -
+            kubectl create secret generic data-processing-secrets \
+              --namespace data-processing \
+              --from-literal="redis-password=${REDIS_PASSWORD}" \
+              --dry-run=client -o yaml | kubectl apply -f -
+            kubectl apply -f k8s/namespace.yaml -f k8s/configmap.yaml -f k8s/redis.yaml
+            sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
+              k8s/api.yaml > "${RUNNER_TEMP}/api.yaml"
+            sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
+              k8s/worker.yaml > "${RUNNER_TEMP}/worker.yaml"
+            kubectl apply -f "${RUNNER_TEMP}/api.yaml" -f "${RUNNER_TEMP}/worker.yaml"
+            kubectl rollout status --namespace data-processing deployment/data-processing-api --timeout=120s
+            kubectl rollout status --namespace data-processing deployment/data-processing-worker --timeout=120s
+            kubectl rollout history --namespace data-processing deployment/data-processing-api
+            kubectl rollout history --namespace data-processing deployment/data-processing-worker
           else
             echo "No active Kubernetes context on runner — creating temporary kind cluster for CD verification"
             if ! command -v kind >/dev/null 2>&1; then
