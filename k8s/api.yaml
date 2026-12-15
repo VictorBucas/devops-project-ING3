@@ -6,6 +6,8 @@ metadata:
   labels:
     app.kubernetes.io/name: data-processing-api
     app.kubernetes.io/part-of: data-processing-service
+  annotations:
+    kubernetes.io/change-cause: "Deploy ghcr.io/victorbucas/devops-project-ing3:sha-REPLACE_WITH_COMMIT_SHA"
 spec:
   replicas: 2
   revisionHistoryLimit: 10
@@ -22,6 +24,10 @@ spec:
       labels:
         app.kubernetes.io/name: data-processing-api
         app.kubernetes.io/part-of: data-processing-service
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "3000"
     spec:
       containers:
         - name: api

@@ -1,6 +1,0 @@
-apiVersion: v2
-name: data-processing
-description: Helm chart for the ST2DCE data-processing service (REST API + Redis queue consumer worker)
-type: application
-version: 0.1.0
-appVersion: "1.0.0"

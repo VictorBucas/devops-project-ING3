@@ -1,6 +1,6 @@
 # ST2DCE DevOps Project — Data-Processing Service
 
-End-to-end DevOps project built around a **data-processing service (REST API + Redis queue consumer worker)** covering containerization, CI/CD automation, Kubernetes deployment (Helm), Infrastructure as Code (Terraform), observability, and incident management.
+End-to-end DevOps project built around a **data-processing service (REST API + Redis queue consumer worker)** covering containerization, CI/CD automation, Kubernetes deployment, Infrastructure as Code (Terraform), observability, and incident management.
 
 > **Collaboration & Git Workflow:** See [CONTRIBUTING.md](CONTRIBUTING.md) for our Simplified Git Flow branching strategy (`main` / `develop` / feature branches), Conventional Commits, Pull Request review rules, and zero-secrets policy.
 
@@ -34,8 +34,7 @@ The application consists of **three cooperating components**:
 .
 ├── .github/
 │   ├── workflows/
-│   │   ├── ci.yml            # CI/CD pipeline (lint, tests, Trivy, GHCR SHA push, Helm CD)
-│   │   └── ephemeral.yml     # Automated ephemeral PR environments (create & destroy)
+│   │   └── ci.yml            # CI/CD pipeline (lint, tests, Trivy, Terraform ephemeral env, GHCR push, CD)
 │   └── pull_request_template.md
 ├── app/
 │   ├── src/                  # API, queue consumer worker, Redis store, metrics, JSON logger
@@ -43,20 +42,16 @@ The application consists of **three cooperating components**:
 │   ├── eslint.config.js      # ESLint static analysis config
 │   ├── package.json
 │   └── package-lock.json
-├── k8s/
-│   ├── kind-config.yaml      # Local 2-node kind cluster config with staging/prod NodePorts
-│   └── charts/
-│       └── data-processing/  # Helm chart (Deployments, Services, ConfigMap, Secret, values)
+├── k8s/                      # Kubernetes manifests (Namespace, ConfigMap, Secret example, Redis, API, Worker)
+├── infra/                    # Terraform IaC (kind cluster + namespace/ConfigMap bootstrap)
 ├── scripts/
 │   └── k8s-smoke-test.mjs    # Cross-platform Kubernetes post-deploy verification script
+├── monitoring/               # Prometheus, Grafana dashboards, alert rules, Loki (upcoming)
+├── docs/                     # Architecture, runbook, incident timeline, postmortem
 ├── Dockerfile                # Optimized multi-stage, non-root, pinned Node 22 Alpine image
 ├── .dockerignore
 ├── docker-compose.yml        # Local 3-component stack (Redis + API + Worker)
 ├── .env.example              # Environment variable template (no secrets)
-├── k8s/                      # Kubernetes namespace, API, worker, Redis and config manifests
-├── infra/                    # Terraform-managed kind cluster, namespace and outputs
-├── monitoring/               # Prometheus, Grafana dashboards, alert rules, Loki (upcoming)
-├── docs/                     # Architecture, runbook, incident timeline, postmortem
 ├── CONTRIBUTING.md
 └── README.md
 ```
@@ -67,10 +62,10 @@ The application consists of **three cooperating components**:
 
 - [x] **R1.** Git repository, Simplified Git Flow (`main` + `develop`), PR template, `.gitignore`
 - [x] **App.** Data-processing service (REST API + Redis queue consumer + `/health`, `/metrics`, JSON logs)
-- [x] **R2.** CI/CD pipeline (lint, unit tests, npm audit & Trivy fs/image scans, immutable SHA push to GHCR, automated Helm CD)
+- [x] **R2.** CI/CD pipeline (lint, unit tests, npm audit & Trivy fs/image scans, immutable SHA push to GHCR, automated CD)
 - [x] **R3.** Optimized multi-stage non-root `Dockerfile` + `.dockerignore` + pinned versions
-- [x] **R4.** Kubernetes deployment (API/worker Deployments, Services, ConfigMap, generated Secret, probes, limits, ≥2 replicas)
-- [x] **R5.** Terraform IaC for the cluster/namespace + CI plan, ephemeral deploy and destroy
+- [x] **R4.** Kubernetes deployment (API/worker Deployments ≥2 replicas, Services, ConfigMap, generated Secret, probes, limits, rolling update, SHA traceability, hybrid/multi-cloud design)
+- [x] **R5.** Terraform IaC in `infra/` (cluster + namespace/ConfigMap bootstrap, validate/plan in CI, ephemeral cluster create & destroy)
 - [ ] **R6.** Observability (Prometheus, Grafana dashboard, ≥2 symptom-based alerts, SLO, Loki logs)
 - [x] **R7.** Fault injection, incident timeline, blameless postmortem, runbook
 - [ ] **R8.** Full architecture diagram & rebuild-from-scratch verification
@@ -82,7 +77,7 @@ The application consists of **three cooperating components**:
 - `git`
 - `node` >= 22 & `npm`
 - `docker` & Docker Compose
-- *(For Kubernetes/Terraform workflows)* `kubectl`, `terraform` >= 1.10.5, `kind` >= 0.30.0, Docker
+- *(For Kubernetes & Terraform workflows)* `kubectl`, `terraform` >= 1.10.5, `kind` >= 0.30.0
 
 ---
 
@@ -121,97 +116,46 @@ npm --prefix app run test:coverage
 
 ---
 
-## How to Deploy on Kubernetes (`kind` + Helm)
+## Terraform Infrastructure (R5)
 
-### 1. Create the local `kind` cluster
+[`infra/`](infra/) uses Terraform and the `tehcyx/kind` provider to provision a disposable local Kubernetes cluster (`kind`) and bootstrap the `data-processing` namespace and `ConfigMap` directly from [`k8s/`](k8s/). This keeps local and CI setups self-contained with zero cloud account required.
 
-```bash
-kind create cluster --config k8s/kind-config.yaml
-kubectl cluster-info --context kind-st2dce-devops
+Run the infrastructure locally from PowerShell:
+
+```powershell
+terraform -chdir=infra init
+terraform -chdir=infra validate
+terraform -chdir=infra plan -var="cluster_name=data-processing-local"
+terraform -chdir=infra apply -var="cluster_name=data-processing-local"
+terraform -chdir=infra output
 ```
 
-### 2. Deploy `staging` or `production` via Helm
+Destroy the cluster cleanly when finished:
 
-```bash
-# Staging (exposed on http://localhost:30080)
-helm upgrade --install data-processing k8s/charts/data-processing \
-  --namespace staging --create-namespace \
-  -f k8s/charts/data-processing/values-staging.yaml \
-  --set image.tag=sha-<COMMIT_SHA> \
-  --atomic --wait --timeout 5m
-
-# Production (exposed on http://localhost:30090)
-helm upgrade --install data-processing k8s/charts/data-processing \
-  --namespace production --create-namespace \
-  -f k8s/charts/data-processing/values-production.yaml \
-  --set image.tag=sha-<COMMIT_SHA> \
-  --atomic --wait --timeout 5m
+```powershell
+terraform -chdir=infra destroy -var="cluster_name=data-processing-local"
 ```
 
-### 3. Verify rollout, traceability & rollback
-
-```bash
-kubectl -n staging get pods,svc
-kubectl -n staging rollout status deployment/data-processing-api
-kubectl -n staging rollout history deployment/data-processing-api
-curl http://localhost:30080/health
-
-# Rollback to previous release if needed
-kubectl -n staging rollout undo deployment/data-processing-api
-```
-
-### 4. Destroy
-
-```bash
-helm uninstall data-processing -n staging
-helm uninstall data-processing -n production
-kind delete cluster --name st2dce-devops
-```
-
----
-
-## CI/CD Pipeline & Self-Hosted Local CD (GitHub Actions)
-
-### Continuous Integration & Delivery ([.github/workflows/ci.yml](.github/workflows/ci.yml))
-1. **Lint & Unit Tests** — `npm ci`, ESLint (`src` + `tests`), unit/API tests with coverage (`node --test`), `Hadolint` on `Dockerfile`, and `helm lint --strict` + `helm template` on `k8s/charts/data-processing`.
-2. **Dependency Security Scan** — Blocking `npm audit --omit=dev --audit-level=high` + Trivy filesystem scan (`CRITICAL`/`HIGH`).
-3. **Build, Trivy Image Scan & Push** — Builds the hardened multi-stage container image tagged with the **immutable commit SHA** (`ghcr.io/victorbucas/devops-project-ing3:sha-<commit>`), runs blocking Trivy image scan, executes a live multi-container smoke test, and pushes to GHCR on `develop` / `main`.
-4. **Automated Deployment (CD)** — Runs `helm upgrade --install --atomic --wait` using the immutable commit SHA tag into namespace `staging` (`develop`) or `production` (`main`), verifies `kubectl rollout status` & `rollout history`, and runs `scripts/k8s-smoke-test.mjs` against the deployed Kubernetes Service.
-   - **Self-Hosted Local `kind` Mode**: Register a GitHub Actions self-hosted runner on the host running `kind` (`Settings → Actions → Runners → New self-hosted runner`) and set repository variable `CD_RUNNER=self-hosted` (`Settings → Secrets and variables → Actions → Variables`).
-   - **Automatic Cloud Fallback**: When `CD_RUNNER` is unset, the deploy job automatically runs on `ubuntu-latest` with a temporary `kind` cluster so merges are never blocked while the local workstation is offline.
-
-### Ephemeral PR Environments ([.github/workflows/ephemeral.yml](.github/workflows/ephemeral.yml))
-- **PR opened / updated**: Builds the PR image, loads it into `kind`, deploys namespace `pr-<number>` with `values-ephemeral.yaml`, and validates it end-to-end with `scripts/k8s-smoke-test.mjs`.
-- **PR closed / merged**: Automatically uninstalls the Helm release and deletes namespace `pr-<number>`.
-
----
-
-## Extending to a Hybrid or Multi-Cloud Setup (R4)
-
-Because the application is **stateless** (all state lives in Redis) and packaged as a **portable OCI image + parameterized Helm chart**, extending this local `kind` setup to a hybrid or multi-cloud architecture requires **zero application code changes**:
-
-1. **Lint & Unit Tests** — `npm ci`, ESLint (`src` + `tests`), unit & HTTP tests with coverage (`node --test`), and Dockerfile linting (`Hadolint`).
-2. **Dependency Security Scan** — `npm audit --omit=dev --audit-level=high` + Trivy filesystem scan (`CRITICAL`/`HIGH` blocking).
-3. **Build, Trivy Image Scan & Smoke Test** — Builds the multi-stage container image tagged with the **immutable commit SHA** (`ghcr.io/<owner>/<repo>:sha-<commit>`), runs a blocking Trivy image scan, and executes a live multi-container integration smoke test (`Redis + API + Worker`).
-4. **Ephemeral Kubernetes Verification** — Runs Terraform format, validation, and plan; creates a unique kind cluster, deploys and verifies the commit-SHA image, then destroys the cluster even if verification fails. On `develop`/`main` pushes, the verified image is then pushed to GHCR.
-5. **Automated Deployment** — Deploys the immutable commit-SHA image to `staging` (`develop`) or `production` (`main`) when `KUBE_CONFIG_B64` and `REDIS_PASSWORD` are configured for that GitHub environment. It applies the manifests, updates both app Deployments to the commit image, waits for rollouts, and prints rollout history.
+- **Inputs & Outputs**: `cluster_name` and `kind_node_image` are declared in [`infra/variables.tf`](infra/variables.tf); [`infra/outputs.tf`](infra/outputs.tf) exports `cluster_name`, `cluster_context`, `kubeconfig_path`, and `namespace`.
+- **State Approach**: Uses Terraform's default local backend (`infra/terraform.tfstate`, ignored by Git) with provider hashes pinned in [`infra/.terraform.lock.hcl`](infra/.terraform.lock.hcl). CI runners and state are short-lived and isolated per run; for a shared or cloud environment, configure an encrypted remote backend with state locking (e.g., S3, GCS, Azure Storage, or HCP Terraform) before applying.
 
 ---
 
 ## Kubernetes Deployment (R4)
 
-The manifests in [`k8s/`](k8s/) deploy the API and queue worker as separate two-replica Deployments, an internal Service for each, and a single Redis Deployment/Service for a small demonstration environment. The API Service is `ClusterIP`; use port-forwarding for local verification. Redis is included to make the example self-contained, not as a production data tier.
+The manifests in [`k8s/`](k8s/) deploy the API and queue worker as separate **two-replica** `Deployment`s with `RollingUpdate` (`maxSurge: 1`, `maxUnavailable: 0`), startup/liveness/readiness probes, CPU/memory `requests` & `limits`, non-root security contexts, Prometheus scrape annotations, and a self-contained Redis `Deployment`/`Service`.
 
 ### Deploy to a Kubernetes cluster
 
-1. **Prepare the cluster and tools.** Install `kubectl`, select the target cluster/context, and ensure it can pull the image from GHCR. If the GHCR package is private, create an `imagePullSecret` in the `data-processing` namespace and add its name under `imagePullSecrets` in both app pod specs.
+1. **Select your cluster context** (for example, the cluster created by Terraform above):
 
    ```powershell
+   $env:KUBECONFIG = (Resolve-Path "infra/.terraform/kubeconfig").Path
    kubectl config current-context
    kubectl apply -f k8s/namespace.yaml
    ```
 
-2. **Create the Redis credential.** [`k8s/data-processing.secret.example.yaml`](k8s/data-processing.secret.example.yaml) shows the required Secret shape; it contains only a placeholder and must not be applied as-is. Generate a value locally and create the cluster Secret with `kubectl` instead. This keeps credential values out of the repository; Kubernetes Secret data is base64-encoded, not encrypted by default, so enable encryption at rest and restrict RBAC access in real clusters.
+2. **Create the Redis credential Secret** ([`k8s/data-processing.secret.example.yaml`](k8s/data-processing.secret.example.yaml) is only a placeholder template and must never be committed with real credentials):
 
    ```powershell
    $bytes = New-Object byte[] 32
@@ -224,74 +168,64 @@ The manifests in [`k8s/`](k8s/) deploy the API and queue worker as separate two-
      --from-literal="redis-password=$redisPassword"
    ```
 
-   Keep the generated value in a password manager. CI creates/updates this same Secret from the `REDIS_PASSWORD` secret configured on each GitHub `staging` and `production` environment.
-
-3. **Set the release image and version.** CI replaces the example image tag and `APP_VERSION` in both app Deployments with the full commit SHA. For a manual release, replace `sha-REPLACE_WITH_COMMIT_SHA` in each image reference and `REPLACE_WITH_COMMIT_SHA` in each `APP_VERSION` value in `k8s/api.yaml` and `k8s/worker.yaml` with the full commit SHA that was built and pushed to GHCR. Never deploy a mutable `latest` tag.
-
-4. **Apply the app configuration and workloads.**
+3. **Render the release commit SHA and apply workloads** (never deploy a mutable `latest` tag):
 
    ```powershell
-   kubectl apply -f k8s/configmap.yaml
-   kubectl apply -f k8s/redis.yaml
-   kubectl apply -f k8s/api.yaml
-   kubectl apply -f k8s/worker.yaml
+   $sha = (git rev-parse HEAD).Trim()
+   (Get-Content k8s/api.yaml -Raw).Replace("sha-REPLACE_WITH_COMMIT_SHA", "sha-$sha").Replace("value: REPLACE_WITH_COMMIT_SHA", "value: $sha") | kubectl apply -f -
+   (Get-Content k8s/worker.yaml -Raw).Replace("sha-REPLACE_WITH_COMMIT_SHA", "sha-$sha").Replace("value: REPLACE_WITH_COMMIT_SHA", "value: $sha") | kubectl apply -f -
+   kubectl apply -f k8s/configmap.yaml -f k8s/redis.yaml
+
    kubectl rollout status -n data-processing deployment/data-processing-redis
    kubectl rollout status -n data-processing deployment/data-processing-api
    kubectl rollout status -n data-processing deployment/data-processing-worker
    ```
 
-5. **Verify health and submit a job.** Forward the internal API Service to your machine, then use the existing health and job endpoints.
+4. **Verify health, metrics, and async job execution**:
 
    ```powershell
-   kubectl port-forward -n data-processing service/data-processing-api 3000:80
+   kubectl port-forward -n data-processing service/data-processing-api 18080:80
+   # In a second terminal:
+   $env:SMOKE_URL = "http://127.0.0.1:18080"
+   $env:EXPECTED_VERSION = $sha
+   node scripts/k8s-smoke-test.mjs
    ```
 
-   In another terminal:
-
-   ```powershell
-   Invoke-RestMethod http://localhost:3000/health
-   Invoke-RestMethod -Method Post http://localhost:3000/api/v1/jobs `
-     -ContentType 'application/json' `
-     -Body '{"type":"text_stats","payload":{"text":"Kubernetes deployment check"}}'
-   kubectl get deployments,services -n data-processing
-   ```
-
-6. **Inspect a release and roll it back if needed.** The immutable image tag contains the source commit SHA; `APP_VERSION` in the image is built from that same SHA. Each Deployment retains up to 10 revisions.
+5. **Inspect release traceability and roll back if needed** (`revisionHistoryLimit: 10`, with `kubernetes.io/change-cause` recording each commit SHA):
 
    ```powershell
    kubectl rollout history -n data-processing deployment/data-processing-api
-   kubectl rollout history -n data-processing deployment/data-processing-api --revision=2
+   kubectl rollout history -n data-processing deployment/data-processing-worker
    kubectl rollout undo -n data-processing deployment/data-processing-api
    ```
 
-   Check the worker history/rollback the same way. To verify the currently running image, use `kubectl get deployment -n data-processing data-processing-api -o jsonpath="{.spec.template.spec.containers[0].image}"`.
+### Extending to a Hybrid or Multi-Cloud Setup
 
-### Extending to hybrid or multi-cloud
+Because both the API and queue consumer are **stateless** and packaged as a **portable OCI image + standard Kubernetes API manifests**, extending this design to a hybrid or multi-cloud architecture requires **zero application code changes**:
 
-These are standard Kubernetes API resources, so the app Deployments, probes, resource budgets, and rolling-update policy can be promoted across conformant clusters with Kustomize or Helm and a GitOps controller such as Argo CD or Flux. Keep a common base and put per-cluster differences (replica counts, resource sizing, hostnames, storage classes, and registry settings) in environment overlays rather than forking manifests.
+1. **Multi-Cluster Control Plane & Config Overlays**: Promote the same base Kubernetes workloads (probes, resource budgets, rolling-update policy) across on-premise (`k3s`/OpenShift) and managed cloud clusters (AWS EKS, GCP GKE, Azure AKS) using Kustomize overlays or Helm values managed via GitOps (Argo CD / Flux) rather than forking manifests.
+2. **Managed, Replicated Data Tier**: Replace the single demo Redis Deployment with a managed, HA Redis service (e.g., AWS ElastiCache, GCP Memorystore, or Redis Enterprise) accessible over private encrypted links so queue and job durability remain independent of pod or cluster lifecycle.
+3. **Ingress, DNS & Global Failover**: Front the internal `ClusterIP` API Service with each cluster's Ingress/Gateway controller + TLS (`cert-manager`), and route global traffic via DNS/Anycast health checks probing `/health` (`503` automatically drains unhealthy clusters).
+4. **Secrets & Registry Portability**: Synchronize secrets from Vault or cloud Secret Managers via External Secrets Operator / CSI Driver, and replicate the same immutable commit-SHA image digests across registries reachable by every cluster.
+5. **Federated Observability**: Scrape the existing `/metrics` endpoints and JSON `stdout` logs in every cluster and forward them to a centralized Prometheus/Thanos + Loki + Grafana stack.
 
-For a hybrid or multi-cloud production design, use a managed Redis-compatible service or a supported replicated data tier instead of this single, ephemeral Redis Deployment; provide private, encrypted connectivity from each cluster and keep queue/data durability independent of pod lifecycle. Use each cloud's ingress/load-balancer and workload-identity integration, while keeping external DNS, TLS, observability, and policy consistent. Store secrets in a managed secret service and synchronize them into each cluster through an approved CSI/external-secrets integration. Publish the same immutable, signed image digest to registries reachable by every cluster, and let GitOps or a controlled deployment pipeline promote the identical release while retaining per-cluster rollout history.
+---
 
-## Terraform Infrastructure (R5)
+## CI/CD Pipeline (GitHub Actions)
 
-[`infra/`](infra/) uses Terraform and the `tehcyx/kind` provider to create a disposable local Kubernetes cluster. Terraform also bootstraps the `data-processing` namespace and its ConfigMap from the Kubernetes manifests. This keeps the CI example self-contained: it needs Docker, Terraform, `kind`, and `kubectl`, but no cloud account or paid cluster.
+Defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and triggered on Pull Requests and pushes to `develop` / `main`:
 
-Run the infrastructure locally from PowerShell:
-
-```powershell
-terraform -chdir=infra init
-terraform -chdir=infra validate
-terraform -chdir=infra plan -var="cluster_name=data-processing-local"
-terraform -chdir=infra apply -var="cluster_name=data-processing-local"
-terraform -chdir=infra output
-terraform -chdir=infra destroy -var="cluster_name=data-processing-local"
-```
-
-The `cluster_name` and `kind_node_image` inputs are declared in `infra/variables.tf`; outputs provide the cluster name, kubectl context, kubeconfig path, and namespace. The generated kubeconfig contains cluster credentials, so keep it private.
-
-CI runs `terraform fmt -check`, `terraform validate`, and `terraform plan`, applies the plan, loads the just-built image into the kind nodes, deploys the Kubernetes manifests, verifies API health and job processing, and runs `terraform destroy` in an always-run cleanup step. The cluster name is unique to each workflow attempt. A fallback `kind delete cluster` handles a cluster left behind if Terraform fails before recording it in state.
-
-State uses Terraform's default local backend: `infra/terraform.tfstate`, with provider selections pinned in the committed `infra/.terraform.lock.hcl`. State and kubeconfig are ignored by Git and must not be committed. CI's runner and state are short-lived and isolated per run. For a shared or long-lived cloud environment, configure an encrypted remote backend with locking (for example, Azure Storage or an S3-compatible backend) before applying; Terraform state can contain credentials and should be access-controlled.
+1. **Lint & Unit Tests** — `npm ci`, ESLint (`src` + `tests`), unit & HTTP tests with coverage (`node --test`), `Hadolint` (`Dockerfile`), Kubernetes YAML syntax validation, and `terraform fmt -check` + `terraform validate`.
+2. **Dependency Security Scan** — Blocking `npm audit --omit=dev --audit-level=high` and Trivy filesystem scan (`CRITICAL`/`HIGH`).
+3. **Build, Trivy Image Scan & Push**:
+   - Builds the hardened multi-stage container image tagged with the **immutable commit SHA** (`ghcr.io/<owner>/<repo>:sha-<commit>`).
+   - Runs a blocking Trivy image scan (`CRITICAL`/`HIGH`) and a live multi-container smoke test (`Redis + API + Worker`).
+   - Runs the **ephemeral Terraform + Kubernetes verification**: `terraform plan` & `apply` (unique `kind` cluster per run), deploys `k8s/*.yaml` with the built commit-SHA image, verifies `/health`, `/metrics`, and async job completion via `scripts/k8s-smoke-test.mjs`, then runs `terraform destroy` in an `always()` cleanup step.
+   - Pushes immutable SHA tags to GHCR on merges to `develop` and `main`.
+4. **Automated Deployment (CD)** — Deploys the immutable commit-SHA release into `staging` (`develop`) or `production` (`main`), waits for `kubectl rollout status`, prints `rollout history`, and runs `scripts/k8s-smoke-test.mjs`. Automatically supports **three target modes**:
+   - **Remote Cluster**: configure GitHub Environment secrets `KUBE_CONFIG_B64` (and `REDIS_PASSWORD`).
+   - **Self-Hosted Local `kind` Cluster**: register a self-hosted runner on the host running `kind` (created with `terraform -chdir=infra apply`) and set repository variable `CD_RUNNER=self-hosted`.
+   - **Automatic Fallback**: when neither is configured, provisions a disposable Terraform `kind` cluster on `ubuntu-latest`, verifies the full CD rollout, and destroys it cleanly.
 
 ---
 
