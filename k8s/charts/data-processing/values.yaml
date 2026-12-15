@@ -1,0 +1,96 @@
+environment: dev
+
+image:
+  repository: ghcr.io/victorbucas/devops-project-ing3
+  # Always override in CD with the immutable commit SHA tag (e.g., sha-<full-sha>)
+  tag: sha-ac6311930f057ceef9233e55f8e5b6f0a9430bfc
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+config:
+  serviceName: data-processing-service
+  nodeEnv: production
+  logLevel: info
+  queueKey: jobs:queue
+  recentJobsKey: jobs:recent
+  jobTtlSeconds: "86400"
+  workerPollTimeoutSeconds: "2"
+
+api:
+  replicaCount: 2
+  port: 3000
+  service:
+    type: ClusterIP
+    port: 80
+    nodePort: null
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  probes:
+    liveness:
+      initialDelaySeconds: 5
+      periodSeconds: 15
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+worker:
+  replicaCount: 2
+  port: 3001
+  service:
+    type: ClusterIP
+    port: 3001
+    nodePort: null
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  probes:
+    liveness:
+      initialDelaySeconds: 5
+      periodSeconds: 15
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+redis:
+  image:
+    repository: redis
+    tag: 7.4.12-alpine3.22
+    pullPolicy: IfNotPresent
+  port: 6379
+  auth:
+    enabled: true
+    # Leave empty to auto-generate and preserve a random password in the K8s Secret,
+    # or inject via --set redis.auth.password=... / existingSecret
+    password: ""
+    existingSecret: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+rollingUpdate:
+  maxSurge: 1
+  maxUnavailable: 0
+
+revisionHistoryLimit: 10
