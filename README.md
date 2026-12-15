@@ -229,6 +229,44 @@ Defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and triggered 
 
 ---
 
+## Observability & Monitoring
+
+### Service Level Objective (SLO)
+
+- **SLO:** 99% of HTTP requests to the API succeed (do not return 5xx) over a rolling 30-day window.
+- **SLI (Indicator):**
+  - `1 - (sum(rate(http_requests_total{status_code=~"5.."}[30d])) / sum(rate(http_requests_total[30d])))`
+- **Alerting:**
+  - Alerts fire if error rate > 5% for 5 minutes, or if 95th percentile latency > 1s for 5 minutes (see Prometheus alert rules).
+
+### Centralized Logging with Loki
+
+- All logs from API and worker services are aggregated in Loki.
+- Access logs and error logs can be queried in Grafana (Explore tab, using the Loki datasource).
+
+#### Example Loki Queries
+
+- **All logs from the API:**
+  ```
+  {container="api"}
+  ```
+- **Error logs from the API:**
+  ```
+  {container="api"} |= "error"
+  ```
+- **Worker logs containing 'fail':**
+  ```
+  {container="worker"} |= "fail"
+  ```
+- **Count of error logs in the last hour:**
+  ```
+  count_over_time({container="api"} |= "error" [1h])
+  ```
+
+For more, see the dashboards and alerting rules in `monitoring/`.
+
+---
+
 ## Team & Declarations
 
 ### Individual Contributions
