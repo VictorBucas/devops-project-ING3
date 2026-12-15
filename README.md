@@ -62,8 +62,8 @@ The application consists of **three cooperating components**:
 - [x] **App.** Data-processing service (REST API + Redis queue consumer + `/health`, `/metrics`, JSON logs)
 - [x] **R2.** CI/CD pipeline (lint, unit tests, npm audit & Trivy fs/image scans, immutable SHA push to GHCR, automated deploy)
 - [x] **R3.** Optimized multi-stage non-root `Dockerfile` + `.dockerignore` + pinned versions
-- [ ] **R4.** Kubernetes deployment (Deployment, Service, ConfigMap, Secret, probes, limits, ≥2 replicas)
-- [ ] **R5.** Terraform IaC in `infra/` + ephemeral environment automation
+- [x] **R4.** Kubernetes deployment (Deployment, Service, ConfigMap, Secret, probes, limits, ≥2 replicas)
+- [x] **R5.** Terraform IaC in `infra/` + ephemeral environment automation
 - [ ] **R6.** Observability (Prometheus, Grafana dashboard, ≥2 symptom-based alerts, SLO, Loki logs)
 - [ ] **R7.** Fault injection, incident timeline, blameless postmortem, runbook
 - [ ] **R8.** Full architecture diagram, rebuild-from-scratch verification, hybrid/multi-cloud design
