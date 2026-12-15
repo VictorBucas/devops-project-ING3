@@ -67,8 +67,8 @@ The application consists of **three cooperating components**:
 - [x] **R4.** Kubernetes deployment (API/worker Deployments ≥2 replicas, Services, ConfigMap, generated Secret, probes, limits, rolling update, SHA traceability, hybrid/multi-cloud design)
 - [x] **R5.** Terraform IaC in `infra/` (cluster + namespace/ConfigMap bootstrap, validate/plan in CI, ephemeral cluster create & destroy)
 - [ ] **R6.** Observability (Prometheus, Grafana dashboard, ≥2 symptom-based alerts, SLO, Loki logs)
-- [ ] **R7.** Fault injection, incident timeline, blameless postmortem, runbook
-- [ ] **R8.** Full architecture diagram & final rebuild-from-scratch verification
+- [x] **R7.** Fault injection, incident timeline, blameless postmortem, runbook
+- [ ] **R8.** Full architecture diagram & rebuild-from-scratch verification
 
 ---
 
