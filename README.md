@@ -161,7 +161,7 @@ The manifests in [`k8s/`](k8s/) deploy the API and queue worker as separate two-
 
    Keep the generated value in a password manager. CI creates/updates this same Secret from the `REDIS_PASSWORD` secret configured on each GitHub `staging` and `production` environment.
 
-3. **Set the release image.** CI replaces the example image tag during deployment with `ghcr.io/victorbucas/devops-project-ing3:sha-<full-commit-sha>`. For a manual release, replace `sha-REPLACE_WITH_COMMIT_SHA` in `k8s/api.yaml` and `k8s/worker.yaml` with the full commit SHA that was built and pushed to GHCR. Never deploy a mutable `latest` tag.
+3. **Set the release image and version.** CI replaces the example image tag and `APP_VERSION` in both app Deployments with the full commit SHA. For a manual release, replace `sha-REPLACE_WITH_COMMIT_SHA` in each image reference and `REPLACE_WITH_COMMIT_SHA` in each `APP_VERSION` value in `k8s/api.yaml` and `k8s/worker.yaml` with the full commit SHA that was built and pushed to GHCR. Never deploy a mutable `latest` tag.
 
 4. **Apply the app configuration and workloads.**
 

@@ -240,8 +240,12 @@ jobs:
 
           sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
             k8s/api.yaml > "${RUNNER_TEMP}/api.yaml"
+          sed -i "s|value: REPLACE_WITH_COMMIT_SHA|value: ${COMMIT_SHA}|g" \
+            "${RUNNER_TEMP}/api.yaml"
           sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
             k8s/worker.yaml > "${RUNNER_TEMP}/worker.yaml"
+          sed -i "s|value: REPLACE_WITH_COMMIT_SHA|value: ${COMMIT_SHA}|g" \
+            "${RUNNER_TEMP}/worker.yaml"
           kubectl --context "${CLUSTER_CONTEXT}" apply \
             -f k8s/redis.yaml \
             -f "${RUNNER_TEMP}/api.yaml" \
@@ -273,8 +277,15 @@ jobs:
             exit 1
           fi
 
-          curl --fail --silent http://127.0.0.1:3000/health \
-            | jq -e --arg sha "${COMMIT_SHA}" '.status == "ok" and .version == $sha'
+          HEALTH_JSON="$(curl --fail --silent http://127.0.0.1:3000/health)"
+          if ! jq -e --arg sha "${COMMIT_SHA}" \
+            '.status == "ok" and .version == $sha' <<< "${HEALTH_JSON}" > /dev/null; then
+            jq --arg sha "${COMMIT_SHA}" \
+              '{status, version, expectedVersion: $sha}' <<< "${HEALTH_JSON}"
+            echo "Ephemeral API health/version check failed." >&2
+            exit 1
+          fi
+          echo "Ephemeral API health and release version verified."
           JOB_ID="$(curl --fail --silent -X POST http://127.0.0.1:3000/api/v1/jobs \
             -H "Content-Type: application/json" \
             -d '{"type":"text_stats","payload":{"text":"Terraform kind smoke test"}}' | jq -r '.id')"
