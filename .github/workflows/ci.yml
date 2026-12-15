@@ -48,16 +48,31 @@ jobs:
           dockerfile: Dockerfile
           failure-threshold: warning
 
-      - name: Validate Kubernetes Helm chart (lint & template)
+      - name: Validate Kubernetes YAML syntax
         run: |
           set -euo pipefail
-          helm lint k8s/charts/data-processing --strict
-          helm lint k8s/charts/data-processing -f k8s/charts/data-processing/values-staging.yaml --strict
-          helm lint k8s/charts/data-processing -f k8s/charts/data-processing/values-production.yaml --strict
-          helm lint k8s/charts/data-processing -f k8s/charts/data-processing/values-ephemeral.yaml --strict
-          helm template data-processing k8s/charts/data-processing \
-            -f k8s/charts/data-processing/values-production.yaml \
-            --namespace production > /dev/null
+          ruby -ryaml -e '
+            files = Dir.glob("k8s/*.yaml").sort
+            abort("No Kubernetes manifests found in k8s/") if files.empty?
+            files.each do |file|
+              docs = YAML.load_stream(File.read(file))
+              abort("Empty manifest: #{file}") if docs.empty?
+              puts "Valid YAML: #{file} (#{docs.length} document(s))"
+            end
+          '
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - name: Validate Terraform formatting and syntax
+        run: |
+          set -euo pipefail
+          terraform -chdir=infra fmt -check -recursive
+          terraform -chdir=infra init -backend=false -input=false -lockfile=readonly
+          terraform -chdir=infra validate
 
   security-deps:
     name: Dependency Security Scan
@@ -128,7 +143,7 @@ jobs:
           push: false
           tags: ${{ steps.meta.outputs.sha_tag }}
           build-args: |
-            APP_VERSION=sha-${{ github.sha }}
+            APP_VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -237,6 +252,8 @@ jobs:
           CLUSTER_NAME: ci-${{ github.run_id }}-${{ github.run_attempt }}
           IMAGE_REF: ${{ steps.meta.outputs.sha_tag }}
           COMMIT_SHA: ${{ github.sha }}
+          SMOKE_URL: http://127.0.0.1:3000
+          EXPECTED_VERSION: ${{ github.sha }}
         run: |
           set -euo pipefail
           export KUBECONFIG="${GITHUB_WORKSPACE}/infra/.terraform/kubeconfig"
@@ -249,14 +266,19 @@ jobs:
             --from-literal="redis-password=${REDIS_PASSWORD}" \
             --dry-run=client -o yaml | kubectl --context "${CLUSTER_CONTEXT}" apply -f -
 
-          sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
-            k8s/api.yaml > "${RUNNER_TEMP}/api.yaml"
-          sed -i "s|value: REPLACE_WITH_COMMIT_SHA|value: ${COMMIT_SHA}|g" \
-            "${RUNNER_TEMP}/api.yaml"
-          sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
-            k8s/worker.yaml > "${RUNNER_TEMP}/worker.yaml"
-          sed -i "s|value: REPLACE_WITH_COMMIT_SHA|value: ${COMMIT_SHA}|g" \
-            "${RUNNER_TEMP}/worker.yaml"
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const sha = process.env.COMMIT_SHA;
+            const outDir = process.env.RUNNER_TEMP;
+            for (const file of ["api.yaml", "worker.yaml"]) {
+              const rendered = fs.readFileSync(path.join("k8s", file), "utf8")
+                .replaceAll("sha-REPLACE_WITH_COMMIT_SHA", `sha-${sha}`)
+                .replaceAll("value: REPLACE_WITH_COMMIT_SHA", `value: ${sha}`);
+              fs.writeFileSync(path.join(outDir, file), rendered, "utf8");
+            }
+          '
+
           kubectl --context "${CLUSTER_CONTEXT}" apply \
             -f k8s/redis.yaml \
             -f "${RUNNER_TEMP}/api.yaml" \
@@ -268,56 +290,17 @@ jobs:
             --namespace data-processing deployment/data-processing-api --timeout=180s
           kubectl --context "${CLUSTER_CONTEXT}" rollout status \
             --namespace data-processing deployment/data-processing-worker --timeout=180s
+          kubectl --context "${CLUSTER_CONTEXT}" rollout history \
+            --namespace data-processing deployment/data-processing-api
 
           kubectl --context "${CLUSTER_CONTEXT}" port-forward \
             --namespace data-processing service/data-processing-api 3000:80 \
-            > "${RUNNER_TEMP}/k8s-port-forward.log" 2>&1 &
+            </dev/null > "${RUNNER_TEMP}/k8s-port-forward.log" 2>&1 &
           PORT_FORWARD_PID=$!
           trap 'kill "${PORT_FORWARD_PID}" 2>/dev/null || true' EXIT
 
-          API_READY=false
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:3000/health > /dev/null; then
-              API_READY=true
-              break
-            fi
-            sleep 2
-          done
-          if [ "${API_READY}" != "true" ]; then
-            cat "${RUNNER_TEMP}/k8s-port-forward.log"
-            exit 1
-          fi
-
-          HEALTH_JSON="$(curl --fail --silent http://127.0.0.1:3000/health)"
-          if ! jq -e --arg sha "${COMMIT_SHA}" \
-            '.status == "ok" and .version == $sha' <<< "${HEALTH_JSON}" > /dev/null; then
-            jq --arg sha "${COMMIT_SHA}" \
-              '{status, version, expectedVersion: $sha}' <<< "${HEALTH_JSON}"
-            echo "Ephemeral API health/version check failed." >&2
-            exit 1
-          fi
-          echo "Ephemeral API health and release version verified."
-          JOB_ID="$(curl --fail --silent -X POST http://127.0.0.1:3000/api/v1/jobs \
-            -H "Content-Type: application/json" \
-            -d '{"type":"text_stats","payload":{"text":"Terraform kind smoke test"}}' | jq -r '.id')"
-          test -n "${JOB_ID}"
-
-          JOB_COMPLETED=false
-          for attempt in $(seq 1 30); do
-            STATUS="$(curl --fail --silent "http://127.0.0.1:3000/api/v1/jobs/${JOB_ID}" \
-              | jq -r '.job.status // "unknown"')"
-            if [ "${STATUS}" = "completed" ]; then
-              JOB_COMPLETED=true
-              break
-            fi
-            sleep 1
-          done
-          if [ "${JOB_COMPLETED}" != "true" ]; then
-            echo "Job ${JOB_ID} did not complete in the ephemeral cluster." >&2
-            exit 1
-          fi
-          curl --fail --silent "http://127.0.0.1:3000/api/v1/jobs/${JOB_ID}" \
-            | jq -e '.job.result.wordCount == 4'
+          sleep 3
+          node scripts/k8s-smoke-test.mjs
 
       - name: Destroy ephemeral Terraform cluster
         if: always()
@@ -375,8 +358,10 @@ jobs:
 
   deploy:
     name: Automated Deployment
-    # Set repository variable CD_RUNNER=self-hosted to deploy directly to your local kind cluster.
-    # Falls back automatically to an ephemeral kind cluster on ubuntu-latest when unset.
+    # Supports 3 target modes automatically:
+    # 1. Remote cluster via KUBE_CONFIG_B64 secret (cloud/VPS)
+    # 2. Persistent local kind cluster on a self-hosted runner (set repo var CD_RUNNER=self-hosted)
+    # 3. Automatic fallback to a disposable Terraform kind cluster on ubuntu-latest
     runs-on: ${{ vars.CD_RUNNER || 'ubuntu-latest' }}
     needs:
       - build-scan-push
@@ -390,103 +375,153 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure Kubernetes target cluster is reachable
+      - name: Setup Terraform (Linux runner)
+        if: runner.os == 'Linux'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+
+      - name: Setup kubectl (Linux runner)
+        if: runner.os == 'Linux'
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.32.0
+
+      - name: Resolve target Kubernetes cluster
         id: cluster
         shell: bash
         env:
           KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
-          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+          CLUSTER_NAME: cd-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           EPHEMERAL_CLUSTER="false"
 
-          if [ -n "${KUBE_CONFIG_B64}" ] && [ -n "$(find k8s -maxdepth 2 \( -name '*.yaml' -o -name '*.yml' \) 2>/dev/null)" ]; then
-            if [ -z "${REDIS_PASSWORD}" ]; then
-              echo "REDIS_PASSWORD must be configured for the ${TARGET_ENV} GitHub environment." >&2
-              exit 1
-            fi
-            echo "Kubernetes configuration detected — applying rollout..."
+          if [ -n "${KUBE_CONFIG_B64:-}" ]; then
+            echo "Target mode: remote Kubernetes cluster via KUBE_CONFIG_B64 secret"
             mkdir -p "${HOME}/.kube"
             echo "${KUBE_CONFIG_B64}" | base64 -d > "${HOME}/.kube/config"
             chmod 600 "${HOME}/.kube/config"
-            kubectl create namespace data-processing --dry-run=client -o yaml | kubectl apply -f -
-            kubectl create secret generic data-processing-secrets \
-              --namespace data-processing \
-              --from-literal="redis-password=${REDIS_PASSWORD}" \
-              --dry-run=client -o yaml | kubectl apply -f -
-            kubectl apply -f k8s/namespace.yaml -f k8s/configmap.yaml -f k8s/redis.yaml
-            sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
-              k8s/api.yaml > "${RUNNER_TEMP}/api.yaml"
-            sed "s|sha-REPLACE_WITH_COMMIT_SHA|sha-${COMMIT_SHA}|g" \
-              k8s/worker.yaml > "${RUNNER_TEMP}/worker.yaml"
-            kubectl apply -f "${RUNNER_TEMP}/api.yaml" -f "${RUNNER_TEMP}/worker.yaml"
-            kubectl rollout status --namespace data-processing deployment/data-processing-api --timeout=120s
-            kubectl rollout status --namespace data-processing deployment/data-processing-worker --timeout=120s
-            kubectl rollout history --namespace data-processing deployment/data-processing-api
-            kubectl rollout history --namespace data-processing deployment/data-processing-worker
+            CLUSTER_CONTEXT="$(kubectl config current-context)"
+          elif kubectl cluster-info >/dev/null 2>&1; then
+            CLUSTER_CONTEXT="$(kubectl config current-context)"
+            echo "Target mode: persistent local cluster (${CLUSTER_CONTEXT})"
           else
-            echo "No active Kubernetes context on runner — creating temporary kind cluster for CD verification"
+            echo "Target mode: disposable Terraform kind cluster (${CLUSTER_NAME})"
             if ! command -v kind >/dev/null 2>&1; then
-              curl -fsSL -o ./kind https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64
-              chmod +x ./kind
-              sudo mv ./kind /usr/local/bin/kind
+              curl --fail --location --silent --show-error \
+                https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64 \
+                --output "${RUNNER_TEMP}/kind"
+              chmod +x "${RUNNER_TEMP}/kind"
+              echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+              export PATH="${RUNNER_TEMP}:${PATH}"
             fi
-            kind create cluster --name ci-cd-verify --wait 120s
+            terraform -chdir=infra init -input=false -lockfile=readonly
+            terraform -chdir=infra apply -input=false -auto-approve -var="cluster_name=${CLUSTER_NAME}"
+            echo "KUBECONFIG=${GITHUB_WORKSPACE}/infra/.terraform/kubeconfig" >> "${GITHUB_ENV}"
+            export KUBECONFIG="${GITHUB_WORKSPACE}/infra/.terraform/kubeconfig"
+            CLUSTER_CONTEXT="$(terraform -chdir=infra output -raw cluster_context)"
             EPHEMERAL_CLUSTER="true"
           fi
 
-          echo "ephemeral_cluster=${EPHEMERAL_CLUSTER}" >> "$GITHUB_OUTPUT"
-          kubectl cluster-info
+          echo "ephemeral_cluster=${EPHEMERAL_CLUSTER}" >> "${GITHUB_OUTPUT}"
+          echo "cluster_context=${CLUSTER_CONTEXT}" >> "${GITHUB_OUTPUT}"
+          kubectl --context "${CLUSTER_CONTEXT}" cluster-info
 
-      - name: Deploy immutable SHA release via Helm (--atomic)
+      - name: Deploy immutable SHA manifests to Kubernetes
         shell: bash
         env:
-          IMAGE_NAME: ${{ needs.build-scan-push.outputs.image_name }}
+          CLUSTER_CONTEXT: ${{ steps.cluster.outputs.cluster_context }}
           COMMIT_SHA: ${{ needs.build-scan-push.outputs.commit_sha }}
           TARGET_ENV: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
-          EPHEMERAL_CLUSTER: ${{ steps.cluster.outputs.ephemeral_cluster }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
         run: |
           set -euo pipefail
-          VALUES_FILE="k8s/charts/data-processing/values-${TARGET_ENV}.yaml"
-          EXTRA_ARGS=()
+          echo "Deploying immutable release sha-${COMMIT_SHA} to ${TARGET_ENV} (context: ${CLUSTER_CONTEXT})"
 
-          if [ "${EPHEMERAL_CLUSTER}" = "true" ]; then
-            EXTRA_ARGS+=(--set api.service.type=ClusterIP --set worker.service.type=ClusterIP)
+          kubectl --context "${CLUSTER_CONTEXT}" apply -f k8s/namespace.yaml
+
+          if [ -n "${REDIS_PASSWORD:-}" ]; then
+            kubectl --context "${CLUSTER_CONTEXT}" create secret generic data-processing-secrets \
+              --namespace data-processing \
+              --from-literal="redis-password=${REDIS_PASSWORD}" \
+              --dry-run=client -o yaml | kubectl --context "${CLUSTER_CONTEXT}" apply -f -
+          elif kubectl --context "${CLUSTER_CONTEXT}" -n data-processing get secret data-processing-secrets >/dev/null 2>&1; then
+            echo "Preserving existing data-processing-secrets in cluster"
+          else
+            GENERATED_PWD="$(node -e "console.log(require('node:crypto').randomBytes(24).toString('base64'))")"
+            kubectl --context "${CLUSTER_CONTEXT}" create secret generic data-processing-secrets \
+              --namespace data-processing \
+              --from-literal="redis-password=${GENERATED_PWD}" \
+              --dry-run=client -o yaml | kubectl --context "${CLUSTER_CONTEXT}" apply -f -
           fi
 
-          echo "Deploying ${IMAGE_NAME}:sha-${COMMIT_SHA} to namespace ${TARGET_ENV}..."
-          helm upgrade --install data-processing k8s/charts/data-processing \
-            --namespace "${TARGET_ENV}" \
-            --create-namespace \
-            -f "${VALUES_FILE}" \
-            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-            --set "image.repository=${IMAGE_NAME}" \
-            --set "image.tag=sha-${COMMIT_SHA}" \
-            --atomic \
-            --wait \
-            --timeout 5m
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const sha = process.env.COMMIT_SHA;
+            const outDir = process.env.RUNNER_TEMP;
+            for (const file of ["api.yaml", "worker.yaml"]) {
+              const rendered = fs.readFileSync(path.join("k8s", file), "utf8")
+                .replaceAll("sha-REPLACE_WITH_COMMIT_SHA", `sha-${sha}`)
+                .replaceAll("value: REPLACE_WITH_COMMIT_SHA", `value: ${sha}`);
+              fs.writeFileSync(path.join(outDir, file), rendered, "utf8");
+            }
+          '
 
-          kubectl -n "${TARGET_ENV}" rollout status deployment/data-processing-api --timeout=120s
-          kubectl -n "${TARGET_ENV}" rollout status deployment/data-processing-worker --timeout=120s
-          kubectl -n "${TARGET_ENV}" rollout history deployment/data-processing-api
-          kubectl -n "${TARGET_ENV}" get pods,svc
+          kubectl --context "${CLUSTER_CONTEXT}" apply \
+            -f k8s/configmap.yaml \
+            -f k8s/redis.yaml \
+            -f "${RUNNER_TEMP}/api.yaml" \
+            -f "${RUNNER_TEMP}/worker.yaml"
+
+          kubectl --context "${CLUSTER_CONTEXT}" -n data-processing rollout status deployment/data-processing-redis --timeout=180s
+          kubectl --context "${CLUSTER_CONTEXT}" -n data-processing rollout status deployment/data-processing-api --timeout=180s
+          kubectl --context "${CLUSTER_CONTEXT}" -n data-processing rollout status deployment/data-processing-worker --timeout=180s
+          kubectl --context "${CLUSTER_CONTEXT}" -n data-processing rollout history deployment/data-processing-api
+          kubectl --context "${CLUSTER_CONTEXT}" -n data-processing rollout history deployment/data-processing-worker
+          kubectl --context "${CLUSTER_CONTEXT}" -n data-processing get pods,svc
 
       - name: Verify live Kubernetes deployment (health, metrics, async job)
         shell: bash
         env:
-          TARGET_ENV: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
-          EXPECTED_VERSION: sha-${{ needs.build-scan-push.outputs.commit_sha }}
+          CLUSTER_CONTEXT: ${{ steps.cluster.outputs.cluster_context }}
+          EXPECTED_VERSION: ${{ needs.build-scan-push.outputs.commit_sha }}
           SMOKE_URL: http://127.0.0.1:18080
         run: |
           set -euo pipefail
-          kubectl -n "${TARGET_ENV}" port-forward svc/data-processing-api 18080:80 </dev/null >/tmp/k8s-pf.log 2>&1 &
+          kubectl --context "${CLUSTER_CONTEXT}" -n data-processing port-forward svc/data-processing-api 18080:80 </dev/null >/tmp/k8s-cd-pf.log 2>&1 &
           PF_PID=$!
           trap 'kill "${PF_PID}" 2>/dev/null || true' EXIT
           sleep 3
           node scripts/k8s-smoke-test.mjs
 
-      - name: Cleanup temporary kind cluster (fallback mode only)
+      - name: Destroy disposable fallback cluster (fallback mode only)
         if: always() && steps.cluster.outputs.ephemeral_cluster == 'true'
         shell: bash
+        env:
+          CLUSTER_NAME: cd-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          kind delete cluster --name ci-cd-verify || true
+          set +e
+          CLEANUP_STATUS=0
+
+          if [ -f infra/terraform.tfstate ]; then
+            terraform -chdir=infra destroy \
+              -input=false \
+              -auto-approve \
+              -var="cluster_name=${CLUSTER_NAME}" \
+              > "${RUNNER_TEMP}/terraform-cd-destroy.log" 2>&1
+            if [ "$?" -ne 0 ]; then
+              echo "::error::Terraform fallback cluster destroy failed; logs kept on runner."
+              CLEANUP_STATUS=1
+            fi
+          fi
+
+          if command -v kind >/dev/null 2>&1; then
+            if kind get clusters | grep -Fxq "${CLUSTER_NAME}"; then
+              kind delete cluster --name "${CLUSTER_NAME}" || CLEANUP_STATUS=1
+            fi
+          fi
+
+          exit "${CLEANUP_STATUS}"
