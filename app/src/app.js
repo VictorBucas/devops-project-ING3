@@ -65,6 +65,15 @@ export function createApiApp({ store, logger, metrics, config }) {
       uptimeSeconds: Math.floor(process.uptime()),
     });
   });
+    
+  app.get('/error', (_req, res) => {
+    res.status(500).json({
+      status: 'error',
+      service: 'api',
+      version: config.appVersion,
+      uptimeSeconds: Math.floor(process.uptime()),
+    });
+  });
 
   app.get('/health', async (_req, res) => {
     const redisUp = await store.ping();
