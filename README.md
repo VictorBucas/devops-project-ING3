@@ -54,7 +54,7 @@ The application consists of **three cooperating components**:
 ├── docker-compose.yml        # Local 3-component stack (Redis + API + Worker)
 ├── .env.example              # Environment variable template (no secrets)
 ├── k8s/                      # Kubernetes namespace, API, worker, Redis and config manifests
-├── infra/                    # Terraform Infrastructure as Code (upcoming)
+├── infra/                    # Terraform-managed kind cluster, namespace and outputs
 ├── monitoring/               # Prometheus, Grafana dashboards, alert rules, Loki (upcoming)
 ├── docs/                     # Architecture, runbook, incident timeline, postmortem
 ├── CONTRIBUTING.md
@@ -70,7 +70,7 @@ The application consists of **three cooperating components**:
 - [x] **R2.** CI/CD pipeline (lint, unit tests, npm audit & Trivy fs/image scans, immutable SHA push to GHCR, automated Helm CD)
 - [x] **R3.** Optimized multi-stage non-root `Dockerfile` + `.dockerignore` + pinned versions
 - [x] **R4.** Kubernetes deployment (API/worker Deployments, Services, ConfigMap, generated Secret, probes, limits, ≥2 replicas)
-- [ ] **R5.** Terraform IaC in `infra/` + ephemeral environment automation
+- [x] **R5.** Terraform IaC for the cluster/namespace + CI plan, ephemeral deploy and destroy
 - [ ] **R6.** Observability (Prometheus, Grafana dashboard, ≥2 symptom-based alerts, SLO, Loki logs)
 - [ ] **R7.** Fault injection, incident timeline, blameless postmortem, runbook
 - [ ] **R8.** Full architecture diagram & rebuild-from-scratch verification
@@ -82,8 +82,7 @@ The application consists of **three cooperating components**:
 - `git`
 - `node` >= 22 & `npm`
 - `docker` & Docker Compose
-- `kind`, `kubectl`, `helm` (for Kubernetes deployment & local CD)
-- *(Upcoming for R5)* `terraform`
+- *(For Kubernetes/Terraform workflows)* `kubectl`, `terraform` >= 1.10.5, `kind` >= 0.30.0, Docker
 
 ---
 
@@ -193,8 +192,9 @@ Because the application is **stateless** (all state lives in Redis) and packaged
 
 1. **Lint & Unit Tests** — `npm ci`, ESLint (`src` + `tests`), unit & HTTP tests with coverage (`node --test`), and Dockerfile linting (`Hadolint`).
 2. **Dependency Security Scan** — `npm audit --omit=dev --audit-level=high` + Trivy filesystem scan (`CRITICAL`/`HIGH` blocking).
-3. **Build, Trivy Image Scan & Push** — Builds the multi-stage container image tagged with the **immutable commit SHA** (`ghcr.io/<owner>/<repo>:sha-<commit>`), runs a blocking Trivy image scan, executes a live multi-container integration smoke test (`Redis + API + Worker`), and pushes to GHCR on `develop`/`main`.
-4. **Automated Deployment** — Deploys the immutable commit-SHA image to `staging` (`develop`) or `production` (`main`) when `KUBE_CONFIG_B64` and `REDIS_PASSWORD` are configured for that GitHub environment. It applies the manifests, updates both app Deployments to the commit image, waits for rollouts, and prints rollout history.
+3. **Build, Trivy Image Scan & Smoke Test** — Builds the multi-stage container image tagged with the **immutable commit SHA** (`ghcr.io/<owner>/<repo>:sha-<commit>`), runs a blocking Trivy image scan, and executes a live multi-container integration smoke test (`Redis + API + Worker`).
+4. **Ephemeral Kubernetes Verification** — Runs Terraform format, validation, and plan; creates a unique kind cluster, deploys and verifies the commit-SHA image, then destroys the cluster even if verification fails. On `develop`/`main` pushes, the verified image is then pushed to GHCR.
+5. **Automated Deployment** — Deploys the immutable commit-SHA image to `staging` (`develop`) or `production` (`main`) when `KUBE_CONFIG_B64` and `REDIS_PASSWORD` are configured for that GitHub environment. It applies the manifests, updates both app Deployments to the commit image, waits for rollouts, and prints rollout history.
 
 ---
 
@@ -226,7 +226,7 @@ The manifests in [`k8s/`](k8s/) deploy the API and queue worker as separate two-
 
    Keep the generated value in a password manager. CI creates/updates this same Secret from the `REDIS_PASSWORD` secret configured on each GitHub `staging` and `production` environment.
 
-3. **Set the release image.** CI replaces the example image tag during deployment with `ghcr.io/victorbucas/devops-project-ing3:sha-<full-commit-sha>`. For a manual release, replace `sha-REPLACE_WITH_COMMIT_SHA` in `k8s/api.yaml` and `k8s/worker.yaml` with the full commit SHA that was built and pushed to GHCR. Never deploy a mutable `latest` tag.
+3. **Set the release image and version.** CI replaces the example image tag and `APP_VERSION` in both app Deployments with the full commit SHA. For a manual release, replace `sha-REPLACE_WITH_COMMIT_SHA` in each image reference and `REPLACE_WITH_COMMIT_SHA` in each `APP_VERSION` value in `k8s/api.yaml` and `k8s/worker.yaml` with the full commit SHA that was built and pushed to GHCR. Never deploy a mutable `latest` tag.
 
 4. **Apply the app configuration and workloads.**
 
@@ -271,6 +271,27 @@ The manifests in [`k8s/`](k8s/) deploy the API and queue worker as separate two-
 These are standard Kubernetes API resources, so the app Deployments, probes, resource budgets, and rolling-update policy can be promoted across conformant clusters with Kustomize or Helm and a GitOps controller such as Argo CD or Flux. Keep a common base and put per-cluster differences (replica counts, resource sizing, hostnames, storage classes, and registry settings) in environment overlays rather than forking manifests.
 
 For a hybrid or multi-cloud production design, use a managed Redis-compatible service or a supported replicated data tier instead of this single, ephemeral Redis Deployment; provide private, encrypted connectivity from each cluster and keep queue/data durability independent of pod lifecycle. Use each cloud's ingress/load-balancer and workload-identity integration, while keeping external DNS, TLS, observability, and policy consistent. Store secrets in a managed secret service and synchronize them into each cluster through an approved CSI/external-secrets integration. Publish the same immutable, signed image digest to registries reachable by every cluster, and let GitOps or a controlled deployment pipeline promote the identical release while retaining per-cluster rollout history.
+
+## Terraform Infrastructure (R5)
+
+[`infra/`](infra/) uses Terraform and the `tehcyx/kind` provider to create a disposable local Kubernetes cluster. Terraform also bootstraps the `data-processing` namespace and its ConfigMap from the Kubernetes manifests. This keeps the CI example self-contained: it needs Docker, Terraform, `kind`, and `kubectl`, but no cloud account or paid cluster.
+
+Run the infrastructure locally from PowerShell:
+
+```powershell
+terraform -chdir=infra init
+terraform -chdir=infra validate
+terraform -chdir=infra plan -var="cluster_name=data-processing-local"
+terraform -chdir=infra apply -var="cluster_name=data-processing-local"
+terraform -chdir=infra output
+terraform -chdir=infra destroy -var="cluster_name=data-processing-local"
+```
+
+The `cluster_name` and `kind_node_image` inputs are declared in `infra/variables.tf`; outputs provide the cluster name, kubectl context, kubeconfig path, and namespace. The generated kubeconfig contains cluster credentials, so keep it private.
+
+CI runs `terraform fmt -check`, `terraform validate`, and `terraform plan`, applies the plan, loads the just-built image into the kind nodes, deploys the Kubernetes manifests, verifies API health and job processing, and runs `terraform destroy` in an always-run cleanup step. The cluster name is unique to each workflow attempt. A fallback `kind delete cluster` handles a cluster left behind if Terraform fails before recording it in state.
+
+State uses Terraform's default local backend: `infra/terraform.tfstate`, with provider selections pinned in the committed `infra/.terraform.lock.hcl`. State and kubeconfig are ignored by Git and must not be committed. CI's runner and state are short-lived and isolated per run. For a shared or long-lived cloud environment, configure an encrypted remote backend with locking (for example, Azure Storage or an S3-compatible backend) before applying; Terraform state can contain credentials and should be access-controlled.
 
 ---
 
