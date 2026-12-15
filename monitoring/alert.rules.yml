@@ -1,0 +1,24 @@
+groups:
+  - name: data-processing-alerts
+    rules:
+      - alert: HighErrorRate
+        # Ratio of 5xx responses over all API requests (SLO: 99% non-5xx), not an absolute req/s rate
+        expr: |
+          sum(rate(http_requests_total{job="api", status_code=~"5.."}[5m]))
+            /
+          sum(rate(http_requests_total{job="api"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High error rate detected"
+          description: "More than 5% of requests are failing with 5xx errors."
+
+      - alert: HighLatency
+        expr: histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High request latency detected"
+          description: "95th percentile latency is above 1 second."
