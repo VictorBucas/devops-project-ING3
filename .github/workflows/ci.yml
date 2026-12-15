@@ -48,6 +48,17 @@ jobs:
           dockerfile: Dockerfile
           failure-threshold: warning
 
+      - name: Validate Kubernetes Helm chart (lint & template)
+        run: |
+          set -euo pipefail
+          helm lint k8s/charts/data-processing --strict
+          helm lint k8s/charts/data-processing -f k8s/charts/data-processing/values-staging.yaml --strict
+          helm lint k8s/charts/data-processing -f k8s/charts/data-processing/values-production.yaml --strict
+          helm lint k8s/charts/data-processing -f k8s/charts/data-processing/values-ephemeral.yaml --strict
+          helm template data-processing k8s/charts/data-processing \
+            -f k8s/charts/data-processing/values-production.yaml \
+            --namespace production > /dev/null
+
   security-deps:
     name: Dependency Security Scan
     runs-on: ubuntu-latest
@@ -117,7 +128,7 @@ jobs:
           push: false
           tags: ${{ steps.meta.outputs.sha_tag }}
           build-args: |
-            APP_VERSION=${{ github.sha }}
+            APP_VERSION=sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -211,7 +222,9 @@ jobs:
 
   deploy:
     name: Automated Deployment
-    runs-on: ubuntu-latest
+    # Set repository variable CD_RUNNER=self-hosted to deploy directly to your local kind cluster.
+    # Falls back automatically to an ephemeral kind cluster on ubuntu-latest when unset.
+    runs-on: ${{ vars.CD_RUNNER || 'ubuntu-latest' }}
     needs:
       - build-scan-push
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
@@ -224,23 +237,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Deploy immutable image
+      - name: Ensure Kubernetes target cluster is reachable
+        id: cluster
+        shell: bash
         env:
-          IMAGE_REF: ${{ needs.build-scan-push.outputs.image_ref }}
-          COMMIT_SHA: ${{ needs.build-scan-push.outputs.commit_sha }}
-          TARGET_ENV: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
           KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
           REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
         run: |
           set -euo pipefail
-          echo "Deploying immutable image ${IMAGE_REF} to environment: ${TARGET_ENV}"
+          EPHEMERAL_CLUSTER="false"
 
           if [ -n "${KUBE_CONFIG_B64}" ] && [ -n "$(find k8s -maxdepth 2 \( -name '*.yaml' -o -name '*.yml' \) 2>/dev/null)" ]; then
             if [ -z "${REDIS_PASSWORD}" ]; then
@@ -267,28 +272,68 @@ jobs:
             kubectl rollout history --namespace data-processing deployment/data-processing-api
             kubectl rollout history --namespace data-processing deployment/data-processing-worker
           else
-            echo "No KUBE_CONFIG_B64 / k8s manifests configured yet — running registry-backed ephemeral deployment verification."
-            docker pull "${IMAGE_REF}"
-            docker network create deploy-verify-net
-            docker run -d --name deploy-redis --network deploy-verify-net redis:7.4.12-alpine3.22
-            docker run -d --name deploy-api --network deploy-verify-net -p 3000:3000 \
-              -e REDIS_HOST=deploy-redis "${IMAGE_REF}"
-            docker run -d --name deploy-worker --network deploy-verify-net -p 3001:3001 \
-              -e REDIS_HOST=deploy-redis -e WORKER_PORT=3001 "${IMAGE_REF}" node src/worker.js
-
-            for i in $(seq 1 30); do
-              if curl -sf http://127.0.0.1:3000/health > /dev/null; then
-                break
-              fi
-              sleep 1
-            done
-
-            curl -sf http://127.0.0.1:3000/health | jq -e --arg sha "${COMMIT_SHA}" '.status == "ok" and .version == $sha'
-            echo "Verified immutable release ${IMAGE_REF} (${TARGET_ENV})."
+            echo "No active Kubernetes context on runner — creating temporary kind cluster for CD verification"
+            if ! command -v kind >/dev/null 2>&1; then
+              curl -fsSL -o ./kind https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64
+              chmod +x ./kind
+              sudo mv ./kind /usr/local/bin/kind
+            fi
+            kind create cluster --name ci-cd-verify --wait 120s
+            EPHEMERAL_CLUSTER="true"
           fi
 
-      - name: Cleanup ephemeral deployment verification
-        if: always()
+          echo "ephemeral_cluster=${EPHEMERAL_CLUSTER}" >> "$GITHUB_OUTPUT"
+          kubectl cluster-info
+
+      - name: Deploy immutable SHA release via Helm (--atomic)
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ needs.build-scan-push.outputs.image_name }}
+          COMMIT_SHA: ${{ needs.build-scan-push.outputs.commit_sha }}
+          TARGET_ENV: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+          EPHEMERAL_CLUSTER: ${{ steps.cluster.outputs.ephemeral_cluster }}
         run: |
-          docker rm -f deploy-api deploy-worker deploy-redis 2>/dev/null || true
-          docker network rm deploy-verify-net 2>/dev/null || true
+          set -euo pipefail
+          VALUES_FILE="k8s/charts/data-processing/values-${TARGET_ENV}.yaml"
+          EXTRA_ARGS=()
+
+          if [ "${EPHEMERAL_CLUSTER}" = "true" ]; then
+            EXTRA_ARGS+=(--set api.service.type=ClusterIP --set worker.service.type=ClusterIP)
+          fi
+
+          echo "Deploying ${IMAGE_NAME}:sha-${COMMIT_SHA} to namespace ${TARGET_ENV}..."
+          helm upgrade --install data-processing k8s/charts/data-processing \
+            --namespace "${TARGET_ENV}" \
+            --create-namespace \
+            -f "${VALUES_FILE}" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+            --set "image.repository=${IMAGE_NAME}" \
+            --set "image.tag=sha-${COMMIT_SHA}" \
+            --atomic \
+            --wait \
+            --timeout 5m
+
+          kubectl -n "${TARGET_ENV}" rollout status deployment/data-processing-api --timeout=120s
+          kubectl -n "${TARGET_ENV}" rollout status deployment/data-processing-worker --timeout=120s
+          kubectl -n "${TARGET_ENV}" rollout history deployment/data-processing-api
+          kubectl -n "${TARGET_ENV}" get pods,svc
+
+      - name: Verify live Kubernetes deployment (health, metrics, async job)
+        shell: bash
+        env:
+          TARGET_ENV: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+          EXPECTED_VERSION: sha-${{ needs.build-scan-push.outputs.commit_sha }}
+          SMOKE_URL: http://127.0.0.1:18080
+        run: |
+          set -euo pipefail
+          kubectl -n "${TARGET_ENV}" port-forward svc/data-processing-api 18080:80 </dev/null >/tmp/k8s-pf.log 2>&1 &
+          PF_PID=$!
+          trap 'kill "${PF_PID}" 2>/dev/null || true' EXIT
+          sleep 3
+          node scripts/k8s-smoke-test.mjs
+
+      - name: Cleanup temporary kind cluster (fallback mode only)
+        if: always() && steps.cluster.outputs.ephemeral_cluster == 'true'
+        shell: bash
+        run: |
+          kind delete cluster --name ci-cd-verify || true
